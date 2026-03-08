@@ -31,20 +31,23 @@ const QUEUE_PREFIX = 'openclaw:mq:';
 const PROC_PREFIX  = 'openclaw:mq:processing:';
 const STALE_MS     = 15 * 60 * 1000; // 15 minutes
 
-// Send a single Redis command, return the raw RESP response string.
+// Send a single Redis command, return the parsed RESP value.
 function sendRedis(cmd) {
   return new Promise((resolve, reject) => {
     const client = net.createConnection(REDIS_PORT, REDIS_HOST);
+    client.setEncoding('utf8');
     let buffer = '';
 
     client.setTimeout(15000);
     client.on('timeout', () => { client.destroy(); reject(new Error('Redis timeout')); });
     client.on('error', reject);
     client.on('data', (chunk) => {
-      buffer += chunk.toString();
-      if (buffer.includes('\r\n')) {
+      buffer += chunk;
+      const parsed = parseRespStream(buffer);
+      if (parsed.complete) {
         client.destroy();
-        resolve(buffer.trim());
+        if (parsed.error) reject(parsed.error);
+        else resolve(parsed.value);
       }
     });
 
@@ -55,29 +58,65 @@ function sendRedis(cmd) {
   });
 }
 
-function parseResp(raw) {
-  const line = raw.split('\r\n')[0];
-  if (line.startsWith('-'))  throw new Error(line.slice(1));
-  if (line.startsWith(':'))  return parseInt(line.slice(1));
-  if (line.startsWith('+'))  return line.slice(1);
-  if (line === '$-1' || line === '*-1') return null;
-  if (line.startsWith('$')) return raw.split('\r\n')[1] || null;
-  if (line.startsWith('*')) {
-    const count = parseInt(line.slice(1));
-    if (count === -1) return null;
-    const parts = raw.split('\r\n');
-    const results = [];
-    let i = 1;
-    for (let n = 0; n < count; n++) { i++; results.push(parts[i++]); }
-    return results;
+function parseRespStream(buffer) {
+  let pos = 0;
+
+  function readLine() {
+    const idx = buffer.indexOf('\r\n', pos);
+    if (idx === -1) return null;
+    const line = buffer.slice(pos, idx);
+    pos = idx + 2;
+    return line;
   }
-  return raw;
+
+  function parse() {
+    if (pos >= buffer.length) return undefined;
+    const type = buffer[pos];
+    if (type === '+' || type === '-' || type === ':') {
+      const line = readLine();
+      if (line === null) return undefined;
+      const val = line.slice(1);
+      if (type === '-') throw new Error(val);
+      if (type === ':') return parseInt(val);
+      return val;
+    }
+    if (type === '$') {
+      const line = readLine();
+      if (line === null) return undefined;
+      const len = parseInt(line.slice(1));
+      if (len === -1) return null;
+      if (pos + len + 2 > buffer.length) return undefined;
+      const val = buffer.slice(pos, pos + len);
+      pos += len + 2;
+      return val;
+    }
+    if (type === '*') {
+      const line = readLine();
+      if (line === null) return undefined;
+      const count = parseInt(line.slice(1));
+      if (count === -1) return null;
+      const arr = [];
+      for (let i = 0; i < count; i++) {
+        const val = parse();
+        if (val === undefined) return undefined;
+        arr.push(val);
+      }
+      return arr;
+    }
+    return undefined; // Unknown type or partial
+  }
+
+  try {
+    const val = parse();
+    return { complete: val !== undefined, value: val };
+  } catch (err) {
+    return { complete: true, error: err };
+  }
 }
 
 // Helpers
 async function getProcessing(queue) {
-  const raw = await sendRedis(['GET', PROC_PREFIX + queue]);
-  const val = parseResp(raw);
+  const val = await sendRedis(['GET', PROC_PREFIX + queue]);
   return val ? JSON.parse(val) : null;
 }
 
@@ -112,14 +151,14 @@ async function main() {
         _retries: 0,
         ...payload   // payload fields sit at the top level
       };
-      const len = parseResp(await sendRedis(['LPUSH', QUEUE_PREFIX + queue, JSON.stringify(envelope)]));
+      const len = await sendRedis(['LPUSH', QUEUE_PREFIX + queue, JSON.stringify(envelope)]);
       console.log(JSON.stringify({ ok: true, queue, id: envelope._id, length: len }));
 
     // ── take <queue> ───────────────────────────────────────────────────────────
     } else if (cmd === 'take') {
       const [queue] = args;
       if (!queue) { console.error('Usage: mq.js take <queue>'); process.exit(1); }
-      const val = parseResp(await sendRedis(['RPOP', QUEUE_PREFIX + queue]));
+      const val = await sendRedis(['RPOP', QUEUE_PREFIX + queue]);
       if (!val) { console.log(JSON.stringify({ ok: true, task: null })); return; }
       const task = JSON.parse(val);
       task._processingStarted = new Date().toISOString();
@@ -184,11 +223,11 @@ async function main() {
     // Requeue stale processing tasks. Progress (_progress) is already in the key —
     // no files, no hardcoded paths.
     } else if (cmd === 'recover') {
-      const keys = parseResp(await sendRedis(['KEYS', PROC_PREFIX + '*'])) || [];
+      const keys = await sendRedis(['KEYS', PROC_PREFIX + '*']) || [];
       const recovered = [];
 
       for (const key of keys) {
-        const val = parseResp(await sendRedis(['GET', key]));
+        const val = await sendRedis(['GET', key]);
         if (!val) continue;
         const task = JSON.parse(val);
         const elapsed = Date.now() - new Date(task._processingStarted).getTime();
@@ -217,21 +256,21 @@ async function main() {
 
     // ── status ─────────────────────────────────────────────────────────────────
     } else if (cmd === 'status') {
-      const allKeys = parseResp(await sendRedis(['KEYS', QUEUE_PREFIX + '*'])) || [];
+      const allKeys = await sendRedis(['KEYS', QUEUE_PREFIX + '*']) || [];
       const queues = {}, processing = {}, stale = [];
 
       for (const key of allKeys) {
         const name = key.replace(QUEUE_PREFIX, '');
         if (name.startsWith('processing:')) {
           const agent = name.replace('processing:', '');
-          const val = parseResp(await sendRedis(['GET', key]));
+          const val = await sendRedis(['GET', key]);
           if (!val) continue;
           const task = JSON.parse(val);
           const elapsed = Date.now() - new Date(task._processingStarted).getTime();
           processing[agent] = { taskId: task._id, since: task._processingStarted, retries: task._retries || 0, hasProgress: !!task._progress };
           if (elapsed > STALE_MS) stale.push({ agent, taskId: task._id, elapsed: Math.round(elapsed / 60000) + 'min' });
         } else {
-          queues[name] = parseResp(await sendRedis(['LLEN', key]));
+          queues[name] = await sendRedis(['LLEN', key]);
         }
       }
 
@@ -241,16 +280,16 @@ async function main() {
     } else if (cmd === 'peek') {
       const [queue] = args;
       if (!queue) { console.error('Usage: mq.js peek <queue>'); process.exit(1); }
-      const val = parseResp(await sendRedis(['LINDEX', QUEUE_PREFIX + queue, '-1']));
+      const val = await sendRedis(['LINDEX', QUEUE_PREFIX + queue, '-1']);
       console.log(JSON.stringify({ ok: true, task: val ? JSON.parse(val) : null }));
 
     // ── list ───────────────────────────────────────────────────────────────────
     } else if (cmd === 'list') {
-      const allKeys = parseResp(await sendRedis(['KEYS', QUEUE_PREFIX + '*'])) || [];
+      const allKeys = await sendRedis(['KEYS', QUEUE_PREFIX + '*']) || [];
       const queues = {};
       for (const key of allKeys) {
         if (key.includes(':processing:')) continue;
-        queues[key.replace(QUEUE_PREFIX, '')] = parseResp(await sendRedis(['LLEN', key]));
+        queues[key.replace(QUEUE_PREFIX, '')] = await sendRedis(['LLEN', key]);
       }
       console.log(JSON.stringify({ ok: true, queues }));
 
