@@ -136,8 +136,11 @@ CEO diagnoses:
 #### Commands
 
 ```bash
-# Send a task
+# Send a task (auto-notifies agent — see "Auto-Notify" below)
 node ~/.openclaw/skills/redis-mq/scripts/mq.js publish <queue> '<json>'
+
+# Send a task without triggering a heartbeat
+node ~/.openclaw/skills/redis-mq/scripts/mq.js publish <queue> '<json>' --no-notify
 
 # Pick up a task (safe: moves to processing key, recoverable on crash)
 node ~/.openclaw/skills/redis-mq/scripts/mq.js take <queue>
@@ -169,6 +172,14 @@ publish ──▶ queue ──▶ take ──▶ processing ──▶ checkpoint
                                            ──▶ stale >15min ──▶ recover ──▶ requeue (_progress preserved)
                                                                            ──▶ (_retries ≥ 3) escalate to secretary
 ```
+
+#### Auto-Notify on Publish
+
+Every `publish` automatically triggers an immediate heartbeat via `openclaw system event --mode now`. This wakes the target agent so it picks up the task right away instead of waiting for the next 5-minute heartbeat cycle.
+
+- **How it works:** After the LPUSH succeeds, `mq.js` spawns a detached `openclaw system event --text "queue:<name>" --mode now` process. Fire-and-forget — never blocks the caller, silently ignores errors.
+- **Opt out:** Pass `--no-notify` to skip the heartbeat trigger (e.g., batch publishing, testing).
+- **No code changes needed in agents:** The notify is built into `mq.js` itself, so every agent benefits automatically when publishing to another agent's queue.
 
 **Critical ordering rule: publish result first, ack second.**
 If you ack first and crash before publishing, the result is lost forever — the task was removed from processing but the result never reached the next queue. If you publish first and crash before acking, the task stays in processing, gets recovered, and may produce a duplicate (recoverable). Always: publish → ack.
@@ -319,6 +330,80 @@ docker run -d --name openclaw-redis --restart unless-stopped \
   -e REDIS_ARGS="--save 600 1 --save 60 100" \
   redis/redis-stack-server:latest
 ```
+
+---
+
+## Scripts & Utilities
+
+All scripts live in `~/.openclaw/scripts/`.
+
+---
+
+### `mq-watch.js` — Read-only MQ monitor
+
+**Path:** `~/.openclaw/scripts/mq-watch.js`
+**Safe:** Uses only Redis read commands (`KEYS`, `LLEN`, `LRANGE`, `GET`). Cannot mutate the queue.
+
+Displays a formatted dashboard of all queue depths, in-flight tasks, checkpoint progress, retry counts, and stale warnings.
+
+```bash
+# Single snapshot
+node ~/.openclaw/scripts/mq-watch.js
+
+# Live dashboard (refresh every 5s)
+node ~/.openclaw/scripts/mq-watch.js --watch
+
+# Custom refresh interval
+node ~/.openclaw/scripts/mq-watch.js --watch 10
+
+# Show full task payload + preview queued items
+node ~/.openclaw/scripts/mq-watch.js --full
+
+# Focus on one agent's queue
+node ~/.openclaw/scripts/mq-watch.js --agent ceo
+
+# Combine flags
+node ~/.openclaw/scripts/mq-watch.js --watch --full --agent ceo
+```
+
+**Output includes:**
+- **In-flight:** agent name, elapsed time, `_progress` checkpoint status, retry count, stale alert (>15 min)
+- **Queues:** depth per agent, `●` indicator when the agent is actively processing
+- **Stale alert:** lists any task stuck >15 min with a hint to run `mq.js recover`
+
+---
+
+### `set-model.js` — Switch agent model(s)
+
+**Path:** `~/.openclaw/scripts/set-model.js`
+
+Edits `openclaw.json` to change the model used by one or all agents. Automatically backs up the config to `openclaw.json.bak` before writing.
+
+```bash
+# Show current model assignments
+node ~/.openclaw/scripts/set-model.js list
+
+# Set all agents + default to Kimi-K2.5
+node ~/.openclaw/scripts/set-model.js all kimi
+
+# Set all agents to MiniMax-M2.5
+node ~/.openclaw/scripts/set-model.js all mimax
+
+# Set a single agent to a different model
+node ~/.openclaw/scripts/set-model.js agent ultron mimax
+
+# Full model ID also accepted
+node ~/.openclaw/scripts/set-model.js all deepinfra/moonshotai/Kimi-K2.5
+```
+
+**Model aliases:**
+
+| Alias | Resolves to |
+|---|---|
+| `kimi` | `deepinfra/moonshotai/Kimi-K2.5` |
+| `mimax` | `deepinfra/MiniMaxAI/MiniMax-M2.5` |
+
+Changes take effect after restarting OpenClaw.
 
 ---
 

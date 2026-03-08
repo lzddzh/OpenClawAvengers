@@ -3,7 +3,7 @@
  * mq.js — Redis message queue CLI for OpenClaw agents
  *
  * Commands:
- *   publish <queue> <json>       Push a task to a queue
+ *   publish <queue> <json>       Push a task to a queue (auto-notifies agent; --no-notify to skip)
  *   take <queue>                 Pop task → moves to processing (safe, recoverable)
  *   checkpoint <queue> <json>    Save progress into the processing key (no file needed)
  *   ack <queue>                  Task done — remove from processing
@@ -25,6 +25,7 @@
  */
 
 const net = require('net');
+const { spawn } = require('child_process');
 
 const REDIS_HOST = process.env.MQ_REDIS_HOST || '127.0.0.1';
 const REDIS_PORT = parseInt(process.env.MQ_REDIS_PORT || '6380');
@@ -115,6 +116,20 @@ function parseRespStream(buffer) {
   }
 }
 
+// Poke the heartbeat runner so the target agent wakes up immediately.
+// Fire-and-forget: spawns detached, never blocks the caller.
+function notifyAgent(queue) {
+  try {
+    const child = spawn('openclaw', [
+      'system', 'event',
+      '--text', `queue:${queue}`,
+      '--mode', 'now',
+      '--json',
+    ], { detached: true, stdio: 'ignore' });
+    child.unref();
+  } catch (_) { /* best-effort — don't fail the publish */ }
+}
+
 // Helpers
 async function getProcessing(queue) {
   const val = await sendRedis(['GET', PROC_PREFIX + queue]);
@@ -138,8 +153,10 @@ async function main() {
 
     // ── publish <queue> <json> ─────────────────────────────────────────────────
     if (cmd === 'publish') {
-      const [queue, ...parts] = args;
-      if (!queue) { console.error('Usage: mq.js publish <queue> <json>'); process.exit(1); }
+      const noNotify = args.includes('--no-notify');
+      const filteredArgs = args.filter(a => a !== '--no-notify');
+      const [queue, ...parts] = filteredArgs;
+      if (!queue) { console.error('Usage: mq.js publish <queue> <json> [--no-notify]'); process.exit(1); }
       const raw = parts.join(' ');
       const payload = parseJsonArg(raw);
       if (typeof payload !== 'object' || payload === null) {
@@ -153,6 +170,7 @@ async function main() {
         ...payload   // payload fields sit at the top level
       };
       const len = await sendRedis(['LPUSH', QUEUE_PREFIX + queue, JSON.stringify(envelope)]);
+      if (!noNotify) notifyAgent(queue);
       console.log(JSON.stringify({ ok: true, queue, id: envelope._id, length: len }));
 
     // ── take <queue> ───────────────────────────────────────────────────────────
