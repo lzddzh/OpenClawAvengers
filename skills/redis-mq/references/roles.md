@@ -63,7 +63,7 @@ CEO diagnoses → adjusts plan → re-dispatches or escalates to user
 - **`parentTaskId`** — links subtask to parent feature
 - **`subtaskId`** — unique subtask ID within a plan
 - **`returnTo`** — always `ceo`. All results go back to CEO.
-- **`type`** — `feature`, `qa-review`, `design`, `design-review`, `question`
+- **`type`** — `feature`, `dev-result`, `qa-review`, `design-spec`, `design-review`, `question`
 
 See `~/.openclaw/docs/virtual-company.md` for full JSON schemas and plan format.
 
@@ -91,3 +91,8 @@ node mq.js nack <queue> '{"step":"...","error":"...","tried":"..."}'
 ```
 
 `_errors[]` accumulates across retries. On retry, read `task._errors` and try a different approach.
+
+## Critical Ordering Rules
+
+1. **Publish first, ack second.** If you ack first and crash before publishing, the result is lost forever. If you publish first and crash before acking, the task stays recoverable (worst case: duplicate, which CEO can handle).
+2. **Single-slot processing.** Each queue has ONE processing key. Always: take → process → ack → take next. Never take twice without acking — the first task is silently overwritten.

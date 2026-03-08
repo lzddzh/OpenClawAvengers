@@ -167,6 +167,11 @@ publish ──▶ queue ──▶ take ──▶ processing ──▶ checkpoint
                                                                            ──▶ (_retries ≥ 3) escalate to secretary
 ```
 
+**Critical ordering rule: publish result first, ack second.**
+If you ack first and crash before publishing, the result is lost forever — the task was removed from processing but the result never reached the next queue. If you publish first and crash before acking, the task stays in processing, gets recovered, and may produce a duplicate (recoverable). Always: publish → ack.
+
+**Single-slot processing:** Each queue has ONE processing key. If you `take` a second task before acking the first, the first task's processing state is silently overwritten. Always: take → process → ack → take next.
+
 #### Message Format (flat envelope)
 
 Every task published gets a flat envelope. System fields use `_` prefix, payload fields sit at the top level:
@@ -351,7 +356,7 @@ Key fields:
 - **`parentTaskId`** — links subtasks back to the original feature request
 - **`subtaskId`** — unique ID for each subtask within a plan
 - **`returnTo`** — always `ceo` (all results go back to CEO). CEO decides next routing.
-- **`type`** — message type: `feature`, `qa-review`, `design-spec`, `design-review`, `question`
+- **`type`** — message type: `feature`, `dev-result`, `qa-review`, `design-spec`, `design-review`, `question`
 
 ### Secretary → CEO (new feature request)
 ```json
@@ -396,6 +401,7 @@ Key fields:
 {
   "parentTaskId": "abc",
   "subtaskId": "abc-1",
+  "type": "dev-result",
   "devResult": "Added Clarity script to index.html, created analytics.ts with trackEvent helper",
   "filesChanged": ["apps/web/index.html", "apps/web/src/analytics.ts"]
 }
@@ -537,8 +543,8 @@ Decouples agents. An agent can crash mid-task and the task isn't lost. The proce
 **Why sequential (QA → Designer → CEO) instead of parallel?**
 Simpler state management. No need to track "waiting for both QA and Designer." QA findings are available to Natasha when she reviews, which makes her UX assessment richer. CEO sees the full picture in one message.
 
-**Why does QA send critical bugs back to Dev directly, not through CEO?**
-Fast path for obvious failures — no need to involve the CEO for clear bugs. CEO is a quality *gate*, not a bug tracker.
+**Why does all routing go through CEO, even QA bugs?**
+Central routing gives CEO full visibility into every feedback loop. CEO can consolidate multiple findings (QA bugs + Designer issues) into one Dev dispatch instead of ping-ponging. CEO tracks loop counts and decides when to stop iterating. No agent routes to another directly — they all report to CEO.
 
 **Why does error context accumulate in `task._errors[]`?**
 So each retry agent can see the full failure history and avoid repeating the same approach. A task that failed 3 times with the same error is a signal to try something fundamentally different.
