@@ -3,7 +3,7 @@
  * mq.js — Redis message queue CLI for OpenClaw agents
  *
  * Commands:
- *   publish <queue> <json>       Push a task to a queue (auto-notifies agent; --no-notify to skip)
+ *   publish <queue> <json>       Push a task to a queue
  *   take <queue>                 Pop task → moves to processing (safe, recoverable)
  *   checkpoint <queue> <json>    Save progress into the processing key (no file needed)
  *   ack <queue>                  Task done — remove from processing
@@ -115,42 +115,6 @@ function parseRespStream(buffer) {
   }
 }
 
-// Poke the heartbeat runner so the target agent wakes up immediately.
-// Returns a promise that resolves after the child exits (with a 10s safety timeout).
-function notifyAgent(queue) {
-  const cmdArgs = ['system', 'event', '--text', `queue:${queue}`, '--mode', 'now', '--json'];
-  logNotify(`NOTIFY queue=${queue} | cmd: openclaw ${cmdArgs.join(' ')}`);
-  logNotify(`NOTIFY env: PATH=${process.env.PATH}`);
-  return new Promise(resolve => {
-    try {
-      const child = spawn('openclaw', cmdArgs, {
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '', stderr = '';
-      child.stdout.on('data', d => { stdout += d; });
-      child.stderr.on('data', d => { stderr += d; });
-      child.on('error', err => {
-        logNotify(`NOTIFY SPAWN ERROR queue=${queue} | ${err.message}`);
-        resolve();
-      });
-      child.on('close', code => {
-        logNotify(`NOTIFY EXIT queue=${queue} | code=${code} | stdout=${stdout.trim()} | stderr=${stderr.trim()}`);
-        resolve();
-      });
-      child.unref();
-      // Safety timeout — don't block publish forever
-      setTimeout(() => {
-        logNotify(`NOTIFY TIMEOUT queue=${queue} | child did not exit within 10s`);
-        resolve();
-      }, 10000);
-    } catch (err) {
-      logNotify(`NOTIFY CATCH ERROR queue=${queue} | ${err.message}`);
-      resolve();
-    }
-  });
-}
-
 // Helpers
 async function getProcessing(queue) {
   const val = await sendRedis(['GET', PROC_PREFIX + queue]);
@@ -174,10 +138,8 @@ async function main() {
 
     // ── publish <queue> <json> ─────────────────────────────────────────────────
     if (cmd === 'publish') {
-      const noNotify = args.includes('--no-notify');
-      const filteredArgs = args.filter(a => a !== '--no-notify');
-      const [queue, ...parts] = filteredArgs;
-      if (!queue) { console.error('Usage: mq.js publish <queue> <json> [--no-notify]'); process.exit(1); }
+      const [queue, ...parts] = args;
+      if (!queue) { console.error('Usage: mq.js publish <queue> <json>'); process.exit(1); }
       const raw = parts.join(' ');
       const payload = parseJsonArg(raw);
       if (typeof payload !== 'object' || payload === null) {
@@ -192,7 +154,6 @@ async function main() {
       };
       const len = await sendRedis(['LPUSH', QUEUE_PREFIX + queue, JSON.stringify(envelope)]);
       console.log(JSON.stringify({ ok: true, queue, id: envelope._id, length: len }));
-      if (!noNotify) await notifyAgent(queue);
 
     // ── take <queue> ───────────────────────────────────────────────────────────
     } else if (cmd === 'take') {
