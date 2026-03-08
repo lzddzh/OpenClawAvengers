@@ -29,6 +29,9 @@ User (Telegram)
   └─▶ Secretary relays to CEO
         └─▶ CEO analyzes, breaks down, creates execution plan
               │
+              ├─▶ CEO sends plan to User for confirmation (via Secretary)
+              │     └─▶ User approves (or chooses from options if vague)
+              │
               ├─▶ [dev] Subtask 1: backend work          ← dispatched immediately
               ├─▶ [designer] Subtask 2: design UI mockup  ← dispatched immediately (parallel!)
               │
