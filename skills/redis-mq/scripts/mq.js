@@ -25,7 +25,6 @@
  */
 
 const net = require('net');
-const { spawn } = require('child_process');
 
 const REDIS_HOST = process.env.MQ_REDIS_HOST || '127.0.0.1';
 const REDIS_PORT = parseInt(process.env.MQ_REDIS_PORT || '6380');
@@ -117,17 +116,39 @@ function parseRespStream(buffer) {
 }
 
 // Poke the heartbeat runner so the target agent wakes up immediately.
-// Fire-and-forget: spawns detached, never blocks the caller.
+// Returns a promise that resolves after the child exits (with a 10s safety timeout).
 function notifyAgent(queue) {
-  try {
-    const child = spawn('openclaw', [
-      'system', 'event',
-      '--text', `queue:${queue}`,
-      '--mode', 'now',
-      '--json',
-    ], { detached: true, stdio: 'ignore' });
-    child.unref();
-  } catch (_) { /* best-effort — don't fail the publish */ }
+  const cmdArgs = ['system', 'event', '--text', `queue:${queue}`, '--mode', 'now', '--json'];
+  logNotify(`NOTIFY queue=${queue} | cmd: openclaw ${cmdArgs.join(' ')}`);
+  logNotify(`NOTIFY env: PATH=${process.env.PATH}`);
+  return new Promise(resolve => {
+    try {
+      const child = spawn('openclaw', cmdArgs, {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', d => { stdout += d; });
+      child.stderr.on('data', d => { stderr += d; });
+      child.on('error', err => {
+        logNotify(`NOTIFY SPAWN ERROR queue=${queue} | ${err.message}`);
+        resolve();
+      });
+      child.on('close', code => {
+        logNotify(`NOTIFY EXIT queue=${queue} | code=${code} | stdout=${stdout.trim()} | stderr=${stderr.trim()}`);
+        resolve();
+      });
+      child.unref();
+      // Safety timeout — don't block publish forever
+      setTimeout(() => {
+        logNotify(`NOTIFY TIMEOUT queue=${queue} | child did not exit within 10s`);
+        resolve();
+      }, 10000);
+    } catch (err) {
+      logNotify(`NOTIFY CATCH ERROR queue=${queue} | ${err.message}`);
+      resolve();
+    }
+  });
 }
 
 // Helpers
@@ -170,8 +191,8 @@ async function main() {
         ...payload   // payload fields sit at the top level
       };
       const len = await sendRedis(['LPUSH', QUEUE_PREFIX + queue, JSON.stringify(envelope)]);
-      if (!noNotify) notifyAgent(queue);
       console.log(JSON.stringify({ ok: true, queue, id: envelope._id, length: len }));
+      if (!noNotify) await notifyAgent(queue);
 
     // ── take <queue> ───────────────────────────────────────────────────────────
     } else if (cmd === 'take') {
