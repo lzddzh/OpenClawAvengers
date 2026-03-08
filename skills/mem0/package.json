@@ -1,0 +1,11 @@
+{
+  "name": "openclaw-mem0",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "mem0ai": "latest",
+    "ollama": "^0.6.3",
+    "openai": "^6.27.0"
+  }
+}

@@ -1,0 +1,18 @@
+allowBuild: sqlite3,protobufjs
+
+onlyBuiltDependencies:
+  - ','
+  - '3'
+  - b
+  - e
+  - f
+  - i
+  - j
+  - l
+  - o
+  - p
+  - q
+  - r
+  - s
+  - t
+  - u

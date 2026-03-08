@@ -1,0 +1,35 @@
+# Secrets & credentials
+credentials/
+identity/
+openclaw.json
+openclaw.json.bak*
+exec-approvals.*
+agents/*/agent/models.json
+agents/*/sessions/
+devices/
+
+# Runtime data
+redis/
+logs/
+delivery-queue/
+*.sock
+.DS_Store
+
+# Node dependencies (reinstallable)
+**/node_modules/
+
+# Media & temp
+media/
+canvas/
+browser/
+
+# MLX env (large, reinstallable)
+mlx-env/
+
+# Project workspaces (separate repos)
+workspace/
+agents/*/workspace/
+
+# OS
+.DS_Store
+Thumbs.db
