@@ -57,9 +57,15 @@ node mem0.js add "ionViewDidEnter fires after useEffect in Ionic" --agent ultron
 **After task — context is disposable:**
 Key knowledge was already extracted to Mem0 during work. Conversation history can be discarded.
 
-## Status: WORKING
+## Status: WORKING (verified 2026-03-08)
 
 All commands functional: add (with LLM fact extraction + dedup), search (semantic), get-all, delete, clear.
+
+API key: reads `MEM0_LLM_API_KEY` env var, falls back to `~/.openclaw/openclaw.json` deepinfra.apiKey.
+
+### Caveats
+- **No hyphens in scope names** — `--project my-app` breaks RediSearch TAG queries. Use `myapp` or `my_app`.
+- **Slow adds (~20-40s)** — Kimi-K2.5 reasoning overhead. Correct but not fast.
 
 ### Patches in `node_modules/mem0ai/dist/oss/` (lost on reinstall)
 

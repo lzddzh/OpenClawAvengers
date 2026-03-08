@@ -613,7 +613,11 @@ Dev doesn't search QA's personal memories. Cross-agent knowledge goes through ta
 2. **RediSearch empty index search** — KNN with TAG filter on empty index fails. Fix: wrapped dedup search in try/catch in `addToVectorStore`.
 3. **KNN hybrid query syntax (DIALECT 2)** — `${filterExpr} =>[KNN ...]` fails; needs parens: `(${filterExpr})=>[KNN ...]`. This was the root cause of search failures and the "empty results" bug in `add`.
 
-**TODO:** Persist patches via `postinstall` script or `patch-package` so they survive `pnpm install`.
+Patches only exist in the pnpm-symlinked copy. **TODO:** Persist via `patch-package`.
+
+**Known issues:**
+- **Hyphenated scope names break RediSearch TAG queries** — use simple names (e.g. `splitfree` not `split-free`)
+- **Kimi-K2.5 is slow (~20-40s per add)** — reasoning model, but works correctly with mem0ai's 4096 max_tokens
 
 **Not yet wired:**
 - Agent SOUL.md files don't yet include Mem0 recall/memorize instructions

@@ -29,6 +29,17 @@
  */
 
 import { Memory } from "mem0ai/oss";
+import { readFileSync } from "node:fs";
+
+// Read DeepInfra API key from openclaw.json (single source of truth)
+function getDeepInfraKey() {
+  try {
+    const cfg = JSON.parse(readFileSync(new URL("../../../openclaw.json", import.meta.url), "utf8"));
+    return cfg.models.providers.deepinfra.apiKey;
+  } catch {
+    return null;
+  }
+}
 
 // Embeddings: local via Ollama (fast, free)
 const OLLAMA_URL   = process.env.MEM0_OLLAMA_URL   || "http://localhost:11434";
@@ -37,7 +48,7 @@ const EMBED_DIMS   = parseInt(process.env.MEM0_EMBED_DIMS || "768");
 
 // LLM: cloud via DeepInfra (same model the agents use)
 const LLM_BASE_URL = process.env.MEM0_LLM_BASE_URL || "https://api.deepinfra.com/v1/openai";
-const LLM_API_KEY  = process.env.MEM0_LLM_API_KEY  || (() => { throw new Error("MEM0_LLM_API_KEY env var is required"); })();
+const LLM_API_KEY  = process.env.MEM0_LLM_API_KEY  || getDeepInfraKey() || (() => { throw new Error("MEM0_LLM_API_KEY env var or openclaw.json deepinfra.apiKey required"); })();
 const LLM_MODEL    = process.env.MEM0_LLM_MODEL    || "moonshotai/Kimi-K2.5";
 
 // Vector store: Redis Stack on port 6380
