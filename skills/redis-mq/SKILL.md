@@ -20,6 +20,8 @@ node ~/.openclaw/skills/redis-mq/scripts/mq.js publish <queue> '<json>'
 # Pick up a task (moves to processing — safe if you crash)
 node ~/.openclaw/skills/redis-mq/scripts/mq.js take <queue>
 
+# Block-wait for a task (instant pickup, no polling delay — preferred over take)
+node ~/.openclaw/skills/redis-mq/scripts/mq.js wait <queue> [timeoutSec]
 # Task done — clear from processing
 node ~/.openclaw/skills/redis-mq/scripts/mq.js ack <queue>
 

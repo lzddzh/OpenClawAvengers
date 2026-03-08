@@ -12,6 +12,7 @@
  *   status                       Show all queues + in-flight + stale detection
  *   peek <queue>                 Preview next task without consuming
  *   list                         List all queues and their lengths
+ *   wait <queue> [timeoutSec]    Block until a task arrives (BLPOP), then move to processing
  *   clear <queue>                Delete all tasks from a queue
  *
  * Message structure (flat):
@@ -129,7 +130,7 @@ async function main() {
   const [,, cmd, ...args] = process.argv;
 
   if (!cmd) {
-    console.error('Usage: mq.js <publish|take|checkpoint|ack|nack|recover|status|peek|list|clear> [args...]');
+    console.error('Usage: mq.js <publish|take|wait|checkpoint|ack|nack|recover|status|peek|list|clear> [args...]');
     process.exit(1);
   }
 
@@ -164,6 +165,52 @@ async function main() {
       task._processingStarted = new Date().toISOString();
       await sendRedis(['SET', PROC_PREFIX + queue, JSON.stringify(task)]);
       console.log(JSON.stringify({ ok: true, task }));
+
+    // ── wait <queue> [timeoutSec] ──────────────────────────────────────────────
+    // Block until a task arrives using BLPOP (instant pickup, no polling).
+    // Moves the task to processing just like `take`.
+    // Default timeout: 55 seconds (fits inside a 1-minute heartbeat window).
+    } else if (cmd === 'wait') {
+      const [queue, timeoutArg] = args;
+      if (!queue) { console.error('Usage: mq.js wait <queue> [timeoutSec]'); process.exit(1); }
+      const timeout = parseInt(timeoutArg) || 55;
+
+      // BRPOP needs a persistent connection — can't reuse sendRedis (it closes after one reply)
+      const result = await new Promise((resolve, reject) => {
+        const client = net.createConnection(REDIS_PORT, REDIS_HOST);
+        client.setEncoding('utf8');
+        let buffer = '';
+
+        client.setTimeout((timeout + 5) * 1000);
+        client.on('timeout', () => { client.destroy(); resolve(null); });
+        client.on('error', (err) => { client.destroy(); reject(err); });
+        client.on('data', (chunk) => {
+          buffer += chunk;
+          const parsed = parseRespStream(buffer);
+          if (parsed.complete) {
+            client.destroy();
+            if (parsed.error) reject(parsed.error);
+            else resolve(parsed.value);
+          }
+        });
+
+        // BRPOP pops from the tail (FIFO order, same as RPOP in take)
+        const req = `*3\r\n$5\r\nBRPOP\r\n` +
+          `$${Buffer.byteLength(QUEUE_PREFIX + queue)}\r\n${QUEUE_PREFIX + queue}\r\n` +
+          `$${Buffer.byteLength(String(timeout))}\r\n${timeout}\r\n`;
+        client.write(req);
+      });
+
+      if (!result) {
+        console.log(JSON.stringify({ ok: true, task: null }));
+      } else {
+        // BRPOP returns [key, value]
+        const val = result[1];
+        const task = JSON.parse(val);
+        task._processingStarted = new Date().toISOString();
+        await sendRedis(['SET', PROC_PREFIX + queue, JSON.stringify(task)]);
+        console.log(JSON.stringify({ ok: true, task }));
+      }
 
     // ── checkpoint <queue> <json> ──────────────────────────────────────────────
     // Save agent progress into the processing key.
