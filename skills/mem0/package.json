@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "mem0ai": "latest",
+    "mem0ai": "2.2.4",
     "ollama": "^0.6.3",
     "openai": "^6.27.0"
   }
