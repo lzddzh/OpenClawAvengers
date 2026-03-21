@@ -27,6 +27,43 @@ Agents **publish** to other agents' queues using `dispatch.js`. The daemon **tak
 
 ---
 
+## Why a Daemon? Why Not Direct Agent-to-Agent Calls?
+
+Agents *could* call each other directly — nothing stops Vision from running `openclaw gateway call agent ultron` after a code review. The problem is what happens when it fails.
+
+```
+Direct call:    Vision ──call──▶ Ultron    (fails = lost forever)
+
+With queue:     Vision ──publish──▶ [Redis] ──daemon──▶ Ultron
+                                      │
+                                 persists here
+                                 until delivered
+```
+
+If Vision calls Ultron directly and Ultron's session is busy, timed out, or crashed, the bug report is gone. Vision has already moved on — nobody retries, nobody knows it was lost.
+
+The **queue is the durability layer**. The daemon is just the bridge that drains it:
+
+- **Delivery fails?** Daemon nacks — message goes back in the queue with error context, retried next cycle.
+- **3 failures?** Auto-escalates to secretary so the user knows something is stuck.
+- **Agent crashes mid-task?** Task is still in the Redis processing key with its last checkpoint. It can resume.
+- **Message ordering?** FIFO from the queue, not whichever gateway call lands first.
+- **Secretary messages?** Need Jarvis NL generation + Telegram relay — no agent should need to know about the Bot API.
+
+### What We Tried First (and Why It Broke)
+
+The original design was exactly this: agents published to queues, then called `sessions_send` to wake the next agent, who would poll its own queue with `mq.js take`. Three things went wrong:
+
+1. **Wake-ups were unreliable.** `sessions_send` is fire-and-forget. If the target agent's session was idle, expired, or mid-task, the wake never landed. The message sat in the queue forever. The pipeline just stopped — silently.
+
+2. **Heartbeats competed for messages.** Each agent's heartbeat script also ran `mq.js take` as a "check for work" step. So you had the wake-up, the agent itself, and the heartbeat all racing for the same message. Jarvis's heartbeat was the worst — it consumed secretary messages (plan approvals, completions) in its webchat context, which has no connection to Telegram. Users never saw them.
+
+3. **`mq.js take` wasn't atomic.** Two separate Redis commands: RPOP (remove from queue) then SET (save to processing). Two separate TCP connections. If SET timed out after RPOP succeeded, the message was gone — removed from the queue, never saved to processing. Irrecoverable.
+
+The daemon solves all three: single consumer (no competition), always polling (no wake-ups needed), atomic Lua take (no message loss).
+
+---
+
 ## Three-Layer Architecture
 
 ```
@@ -228,3 +265,19 @@ Three critical bugs were identified and fixed during the initial end-to-end pipe
 2. **Non-atomic take (message loss)** — `mq.js take` used two separate Redis commands (RPOP then SET). If SET timed out after RPOP, the message vanished. Fixed: Lua EVAL script for single-operation atomic take.
 
 3. **RESP parser UTF-8 hang** — `setEncoding('utf8')` on the Redis socket made `buffer.length` return character count instead of byte count. Redis RESP uses byte lengths for bulk strings, so multi-byte UTF-8 characters caused the parser to think responses were always incomplete. The daemon hung permanently on any message with non-ASCII content. Fixed: raw `Buffer` handling with byte-accurate parsing.
+
+4. **Dev skipping review pipeline** — Ultron used `dispatch.js done`, which publishes directly to `secretary` — skipping QA and Designer entirely. Fixed: added `dispatch.js handoff` command for Dev to route work to `qa` or `designer`. Updated Ultron's SOUL.md to use `handoff` instead of `done`.
+
+5. **Secretary handler crash on varied payload shapes** — Agents sent `filesChanged` as `{}` (object) instead of `[]` (array), and `summary` as a JSON string instead of plain text. The secretary handler called `.join()` on a non-array and crashed. Fixed: type-checking in `buildSecretaryPrompt` — handles array, object, and string for `filesChanged`; auto-parses JSON-wrapped `summary`.
+
+---
+
+## Operational Lessons
+
+**SOUL.md updates don't take effect in active sessions.** An agent's session caches the instructions it was started with. If you update SOUL.md while a session is running, the agent keeps following the old instructions. To force a reload, you must end the session (e.g., rename the `.jsonl` session file) so the next interaction starts fresh with the updated SOUL.md.
+
+**Agents hallucinate state they haven't checked.** Jarvis reported "Snake game is with QA and Designer for review" on `/start` without querying any queue — it fabricated a plausible status. Agents must read actual queue state (via `mq.js status` or Redis) before reporting on task progress. Never trust an agent's claim about pipeline state unless it ran a command to check.
+
+**Per-command process spawning doesn't scale for polling.** The original daemon spawned `node mq.js take <queue>` via `execSync` for each poll — 5 queues × every 2 seconds = ~150 new Node processes per minute, each opening a fresh TCP connection to Redis. Under load, connection timeouts cascaded. A single persistent TCP socket eliminated this entirely.
+
+**`dispatch.js` commands must auto-ack.** Early versions required agents to manually call `mq.js ack` after dispatching. Agents forgot, leaving stale processing keys that blocked their queue. Now every dispatch command that routes to another agent (`handoff`, `pass`, `bugs`, `design-pass`, `design-fail`, `done`) calls `ack()` internally.
