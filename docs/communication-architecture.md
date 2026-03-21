@@ -281,3 +281,68 @@ Three critical bugs were identified and fixed during the initial end-to-end pipe
 **Per-command process spawning doesn't scale for polling.** The original daemon spawned `node mq.js take <queue>` via `execSync` for each poll — 5 queues × every 2 seconds = ~150 new Node processes per minute, each opening a fresh TCP connection to Redis. Under load, connection timeouts cascaded. A single persistent TCP socket eliminated this entirely.
 
 **`dispatch.js` commands must auto-ack.** Early versions required agents to manually call `mq.js ack` after dispatching. Agents forgot, leaving stale processing keys that blocked their queue. Now every dispatch command that routes to another agent (`handoff`, `pass`, `bugs`, `design-pass`, `design-fail`, `done`) calls `ack()` internally.
+
+---
+
+## Mem0 Memory Layer
+
+Long-term memory for agents via the `@mem0/openclaw-mem0` plugin (self-hosted open-source mode). Agents use `memory_search` and `memory_store` tools to recall and save learnings across sessions.
+
+### Architecture
+
+```
+Agent calls memory_search/memory_store
+  └─▶ openclaw-mem0 plugin
+        ├─ Embeddings: Ollama nomic-embed-text (local, 768 dims)
+        ├─ Vector store: Redis Stack (port 6380, same instance as MQ)
+        └─ LLM (fact extraction): Qwen3-30B-A3B via DeepInfra
+```
+
+- **Embeddings** run locally via Ollama — no API calls, no latency
+- **Vector store** shares the Redis Stack instance with the MQ queues (separate key prefix `mem0:`)
+- **LLM** is only used for extracting facts from conversations ("what's worth remembering"). Uses DeepInfra's `Qwen/Qwen3-30B-A3B` — cheap, fast, and compatible with `mem0ai`'s `response_format: json_object`
+- **Per-agent isolation**: each agent gets its own userId namespace (`stark_agent_ultron`, `stark_agent_vision`, etc.)
+- **Auto-recall/capture**: plugin auto-injects relevant memories before each agent turn and stores key facts after
+
+### Config (`openclaw.json` → `plugins.entries.openclaw-mem0.config`)
+
+```json
+{
+  "mode": "open-source",
+  "userId": "stark",
+  "autoRecall": true,
+  "autoCapture": true,
+  "topK": 5,
+  "oss": {
+    "embedder": {
+      "provider": "ollama",
+      "config": { "model": "nomic-embed-text:latest", "url": "http://localhost:11434", "embeddingDims": 768 }
+    },
+    "vectorStore": {
+      "provider": "redis",
+      "config": { "collectionName": "mem0_openclaw", "redisUrl": "redis://localhost:6380", "embeddingModelDims": 768 }
+    },
+    "llm": {
+      "provider": "openai",
+      "config": { "model": "Qwen/Qwen3-30B-A3B", "baseURL": "https://api.deepinfra.com/v1/openai", "apiKey": "..." }
+    }
+  }
+}
+```
+
+### Bugs Fixed (2026-03-21)
+
+Five issues were identified and fixed to get Mem0 working:
+
+1. **Missing peer dependencies** — `mem0ai` v2.4.2 requires `ollama` and `redis` as peer deps for OSS mode, but they weren't installed. The import `mem0ai/oss` failed with `Cannot find module 'ollama'`. Fixed: `pnpm add ollama@^0.5.14 redis@^4.7.1`.
+
+2. **Native binding not compiled** — `better-sqlite3` (used for memory history) needs a compiled `.node` binary. pnpm's content-addressable store didn't auto-rebuild it after install, so `new Memory()` crashed with `Could not locate the bindings file`. Fixed: `npm rebuild` from within the pnpm store path for `better-sqlite3`.
+
+3. **Config key casing** — `openclaw.json` used snake_case keys (`redis_url`, `collection_name`, `api_key`, `openai_base_url`) but `mem0ai` v2.4.2 expects camelCase (`redisUrl`, `collectionName`, `apiKey`, `baseURL`). The SDK's `ConfigManager.mergeConfig` only normalizes some keys (embedder), not vectorStore or LLM. Result: Redis connected to wrong port (default 6379), API key was undefined. Fixed: changed all config keys to camelCase. Also added `embeddingModelDims: 768` to vectorStore config — `RedisDB` reads this for the index schema, but `_autoInitialize` only sets `dimension` (different key).
+
+4. **LLM incompatibility** — Two models failed:
+   - *Kimi-for-coding*: returns 403, only allows requests from coding agent clients (Claude Code, Kimi CLI, etc.)
+   - *GLM 4.7 Flash*: puts JSON responses in `reasoning_content` instead of `content` when `response_format: json_object` is set. Also returns `tool_calls: []` (empty array, but truthy), causing `mem0ai`'s `generateResponse` to return an object instead of a string → `removeCodeBlocks()` crashes with `text.replace is not a function`
+   - Fixed: switched to `Qwen/Qwen3-30B-A3B` via DeepInfra — returns proper JSON in `content`, `tool_calls: null`
+
+5. **RediSearch filter syntax error** — The plugin's userId format `stark:agent:vision` (colons) broke the RediSearch TAG filter query `@user_id:{stark:agent:vision}`. Colons and dashes are special characters in RediSearch query syntax. Fixed: changed separator to underscore in `effectiveUserId` and `agentUserId` functions (`stark_agent_vision`).

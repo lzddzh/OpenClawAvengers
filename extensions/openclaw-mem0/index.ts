@@ -634,12 +634,12 @@ export function extractAgentId(sessionKey: string | undefined): string | undefin
  */
 export function effectiveUserId(baseUserId: string, sessionKey?: string): string {
   const agentId = extractAgentId(sessionKey);
-  return agentId ? `${baseUserId}:agent:${agentId}` : baseUserId;
+  return agentId ? `${baseUserId}_agent_${agentId}` : baseUserId;
 }
 
 /** Build a user_id for an explicit agentId (e.g. from tool params). */
 export function agentUserId(baseUserId: string, agentId: string): string {
-  return `${baseUserId}:agent:${agentId}`;
+  return `${baseUserId}_agent_${agentId}`;
 }
 
 /**

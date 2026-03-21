@@ -16,7 +16,9 @@
   },
   "dependencies": {
     "@sinclair/typebox": "0.34.47",
-    "mem0ai": "^2.2.1"
+    "mem0ai": "^2.2.1",
+    "ollama": "^0.5.18",
+    "redis": "^4.7.1"
   },
   "openclaw": {
     "extensions": [
