@@ -9,12 +9,12 @@ A multi-agent software team built on OpenClaw. Each agent has a dedicated role, 
 | Agent | OpenClaw ID | Identity | Queue | Telegram Bot | Responsibility |
 |---|---|---|---|---|---|
 | Secretary | `main` | 🦾 Jarvis | `secretary` | `@jarvis_starks_bot` (default) | Only user-facing agent. Relays between user and CEO. |
-| CEO | `steve` | 🦅 Steve Rogers | `ceo` | _(internal only)_ | The brain. Plans, breaks down, schedules, monitors, adapts, ships. |
+| CEO | `steve` | 🦅 Steve Rogers | `ceo` | `@steve_starks_bot` | The brain. Plans, breaks down, schedules, monitors, adapts, ships. |
 | Developer | `ultron` | 🤖 Ultron | `dev` | `@ultron_starks_bot` | Writes code. Implements subtasks from CEO. |
 | QA Engineer | `vision` | 👁️ Vision | `qa` | `@vision_starks_bot` | Code review: correctness, security, edge cases. Reports to CEO. |
-| Designer | `natasha` | 🎨 Natasha | `designer` | _(internal only)_ | UX/UI design + review. Reports to CEO. |
+| Designer | `natasha` | 🎨 Natasha | `designer` | `@natasha_starks_bot` | UX/UI design + review. Reports to CEO. |
 
-All agents run **Kimi-K2.5** via DeepInfra (`deepinfra/moonshotai/Kimi-K2.5`).
+All agents run **Kimi-K2.5** via Kimi's native platform (`kimi/kimi-for-coding`).
 
 ---
 
@@ -85,14 +85,16 @@ Instead of linear Dev→QA→Designer→CEO (slow), CEO runs independent work in
 
 ### Feedback Loops
 
-All results flow back to CEO. CEO decides routing:
+Routing is decentralized for efficiency. Agents can route directly to each other within established patterns:
 
 ```
-[qa] reports bugs → CEO sends back to [dev] with specific bugs → [qa] reviews fix
-[designer] reports UX issues → CEO sends back to [dev] → [qa] reviews → [designer] re-checks
+[qa] reports bugs → [qa] sends directly to [dev] (rounds 1-2, no CEO hop needed)
+[qa] reports pass on UI task → [qa] sends to [designer] for UX review
+[designer] reports fixes needed → [designer] sends directly to [dev]
+[dev] completes work → [dev] reports to whoever is in returnTo
 ```
 
-CEO controls all loops. No agent routes to another agent — they all report to CEO, CEO dispatches.
+CEO sets up the initial dispatch and handles escalations, but agents route directly to each other during feedback loops to avoid unnecessary round-trips through CEO.
 
 ### Loop Limits
 
@@ -136,10 +138,10 @@ CEO diagnoses:
 #### Commands
 
 ```bash
-# Send a task (auto-notifies agent — see "Auto-Notify" below)
+# Send a task (caller must wake target agent via sessions_send — see below)
 node ~/.openclaw/skills/redis-mq/scripts/mq.js publish <queue> '<json>'
 
-# Send a task without triggering a heartbeat
+# Send a task (without waking the target agent)
 node ~/.openclaw/skills/redis-mq/scripts/mq.js publish <queue> '<json>' --no-notify
 
 # Pick up a task (safe: moves to processing key, recoverable on crash)
@@ -173,13 +175,13 @@ publish ──▶ queue ──▶ take ──▶ processing ──▶ checkpoint
                                                                            ──▶ (_retries ≥ 3) escalate to secretary
 ```
 
-#### Auto-Notify on Publish
+#### Waking the Target Agent After Publish
 
-Every `publish` automatically triggers an immediate heartbeat via `openclaw system event --mode now`. This wakes the target agent so it picks up the task right away instead of waiting for the next 5-minute heartbeat cycle.
+After publishing a task, the sending agent must explicitly wake the target agent by calling `sessions_send`. The old `openclaw system event --mode now` auto-notify mechanism is broken on local gateways and has been retired.
 
-- **How it works:** After the LPUSH succeeds, `mq.js` spawns a detached `openclaw system event --text "queue:<name>" --mode now` process. Fire-and-forget — never blocks the caller, silently ignores errors.
-- **Opt out:** Pass `--no-notify` to skip the heartbeat trigger (e.g., batch publishing, testing).
-- **No code changes needed in agents:** The notify is built into `mq.js` itself, so every agent benefits automatically when publishing to another agent's queue.
+- **How it works:** After `publish` succeeds, the sending agent calls `sessions_send` to the target agent's session. This wakes the agent so it picks up the task right away instead of waiting for the next 30-minute heartbeat cycle.
+- **Every agent is responsible** for calling `sessions_send` after every `publish`. This is not automatic — it must be done explicitly in the agent's workflow.
+- **Opt out:** If you don't need immediate pickup (e.g., batch publishing, testing), you can skip the `sessions_send` call and let the next heartbeat pick it up.
 
 **Critical ordering rule: publish result first, ack second.**
 If you ack first and crash before publishing, the result is lost forever — the task was removed from processing but the result never reached the next queue. If you publish first and crash before acking, the task stays in processing, gets recovered, and may produce a duplicate (recoverable). Always: publish → ack.
@@ -312,9 +314,9 @@ node ~/.openclaw/skills/redis-mq/scripts/mq.js clear <queue>
 
 **Main config:** `~/.openclaw/openclaw.json`
 
-**Model:** All agents use `deepinfra/moonshotai/Kimi-K2.5` (262K context, native vision, $0.45/$2.25 per M tokens)
+**Model:** All agents use `kimi/kimi-for-coding` (Kimi-K2.5 via Kimi's native platform, 262K context)
 
-**DeepInfra API key** is stored in `openclaw.json` under `models.providers.deepinfra.apiKey`.
+**Kimi API key** is stored in `openclaw.json` under `models.providers.kimi.apiKey`.
 
 **Redis** — dedicated container `openclaw-redis` on `127.0.0.1:6380`.
 - Image: `redis/redis-stack-server:latest` (includes RediSearch for vector search)
@@ -422,7 +424,7 @@ Changes take effect after restarting OpenClaw.
      "id": "<name>",
      "workspace": "/Users/stark/.openclaw/agents/<name>/workspace",
      "agentDir": "/Users/stark/.openclaw/agents/<name>/agent",
-     "model": "deepinfra/moonshotai/Kimi-K2.5",
+     "model": "kimi/kimi-for-coding",
      "identity": { "name": "Display Name", "emoji": "🔧" }
    }
    ```
@@ -443,7 +445,7 @@ Changes take effect after restarting OpenClaw.
 Key fields:
 - **`parentTaskId`** — links subtasks back to the original feature request
 - **`subtaskId`** — unique ID for each subtask within a plan
-- **`returnTo`** — always `ceo` (all results go back to CEO). CEO decides next routing.
+- **`returnTo`** — where results go back. CEO sets this per-dispatch: `qa` for small/medium tasks (QA routes from there), `ceo` for trivial tasks where CEO handles directly.
 - **`type`** — message type: `feature`, `dev-result`, `qa-review`, `design-spec`, `design-review`, `question`
 
 ### Secretary → CEO (new feature request)
@@ -467,7 +469,7 @@ Key fields:
   "project": "splitfree",
   "projectPath": "~/my_projects/splitfree",
   "context": "Clarity project ID: abc123. See docs at clarity.ms",
-  "returnTo": "ceo"
+  "returnTo": "qa"
 }
 ```
 
@@ -480,7 +482,7 @@ Key fields:
   "subtaskId": "abc-2",
   "project": "splitfree",
   "context": "Existing app uses Ionic + React. Dark theme. See existing pages for style reference.",
-  "returnTo": "ceo"
+  "returnTo": "qa"
 }
 ```
 
@@ -504,7 +506,7 @@ Key fields:
   "subtaskId": "abc-1",
   "devResult": "...",
   "filesChanged": ["apps/web/index.html", "apps/web/src/analytics.ts"],
-  "returnTo": "ceo"
+  "returnTo": "qa"
 }
 ```
 
@@ -531,7 +533,7 @@ Key fields:
   "parentTaskId": "abc",
   "subtaskId": "abc-3",
   "devResult": "...",
-  "returnTo": "ceo"
+  "returnTo": "qa"
 }
 ```
 
@@ -613,8 +615,8 @@ Plans live in `~/.openclaw/agents/steve/workspace/plans/`. Active plans drive CE
 **Why does CEO receive features first, not Dev?**
 Because a project manager who plans before execution beats a developer who starts coding immediately. CEO can parallelize work, estimate effort, identify blockers early, and keep all agents busy simultaneously.
 
-**Why CEO-driven routing instead of agent-to-agent?**
-Central routing gives CEO full visibility. He sees all results, decides routing, tracks iterations. No agent is a dead end — everything flows through CEO. This also lets CEO consolidate feedback (QA bugs + Designer issues) into one Dev dispatch instead of ping-ponging.
+**Why decentralized routing instead of everything through CEO?**
+Direct agent-to-agent routing (QA→Dev, Designer→Dev, QA→Designer) eliminates unnecessary round-trips through CEO for routine feedback loops. CEO still sets up the initial dispatch and handles escalations, but agents route directly during iterations. This cuts latency on feedback loops while CEO retains visibility through plan files and heartbeat monitoring.
 
 **Why file-based plans instead of Redis state?**
 Plans survive agent crashes without Redis. CEO reads plan files on every heartbeat to know what's in flight. Simple, debuggable (you can `cat` a plan), no extra infrastructure.
@@ -631,8 +633,8 @@ Decouples agents. An agent can crash mid-task and the task isn't lost. The proce
 **Why sequential (QA → Designer → CEO) instead of parallel?**
 Simpler state management. No need to track "waiting for both QA and Designer." QA findings are available to Natasha when she reviews, which makes her UX assessment richer. CEO sees the full picture in one message.
 
-**Why does all routing go through CEO, even QA bugs?**
-Central routing gives CEO full visibility into every feedback loop. CEO can consolidate multiple findings (QA bugs + Designer issues) into one Dev dispatch instead of ping-ponging. CEO tracks loop counts and decides when to stop iterating. No agent routes to another directly — they all report to CEO.
+**Why do agents route directly instead of everything going through CEO?**
+For routine feedback loops (QA bugs to Dev, Designer fixes to Dev), direct routing avoids a wasteful CEO hop. QA sends bugs directly to Dev for rounds 1-2, and QA sends passes to Designer for UI tasks. CEO still tracks loop counts via plan files and steps in when loops exceed limits or escalation is needed.
 
 **Why does error context accumulate in `task._errors[]`?**
 So each retry agent can see the full failure history and avoid repeating the same approach. A task that failed 3 times with the same error is a signal to try something fundamentally different.
@@ -646,8 +648,8 @@ File-based checkpoints required `recover` to know every agent's workspace path a
 **Why Redis Stack instead of plain Redis?**
 Redis Stack includes the RediSearch module, which provides vector search. This enables Mem0 (the memory layer) to use the same Redis instance for both MQ and vector storage. One less service to manage.
 
-**Why are Steve and Natasha internal-only (no Telegram)?**
-They don't need to talk to the user. All user communication flows through Secretary. If you want to DM them on Telegram, create bots via BotFather and add them to `channels.telegram.accounts`.
+**Why do Steve and Natasha have Telegram bots if they're not user-facing?**
+All user communication flows through Secretary. Steve and Natasha have Telegram bot configs and bindings in `openclaw.json` for admin/debug access and direct messaging, but users interact with the team through Secretary only.
 
 ---
 
@@ -694,37 +696,16 @@ Key knowledge was extracted to Mem0 during work. The conversation history (worki
 
 Dev doesn't search QA's personal memories. Cross-agent knowledge goes through task messages (CEO embeds context when dispatching).
 
-### Implementation Status
+### Implementation
 
-**Working:**
-- `~/.openclaw/skills/mem0/scripts/mem0.js` — CLI with `add`, `search`, `get-all`, `delete`, `clear`
-- Redis Stack with RediSearch vector module (port 6380)
-- Ollama `nomic-embed-text` for local embeddings (768 dims, free)
-- DeepInfra Kimi-K2.5 for LLM fact extraction (same model as agents)
+Using the official `@mem0/openclaw-mem0` plugin (installed via `openclaw plugins install @mem0/openclaw-mem0`).
 
-**Patched Issues (3 patches in `node_modules/mem0ai/dist/oss/index.{js,mjs}`, lost on reinstall):**
-1. **`tool_calls` empty array is truthy** — DeepInfra returns `tool_calls: []`. Fix: `if (response.tool_calls?.length)` (4 occurrences).
-2. **RediSearch empty index search** — KNN with TAG filter on empty index fails. Fix: wrapped dedup search in try/catch in `addToVectorStore`.
-3. **KNN hybrid query syntax (DIALECT 2)** — `${filterExpr} =>[KNN ...]` fails; needs parens: `(${filterExpr})=>[KNN ...]`. This was the root cause of search failures and the "empty results" bug in `add`.
+- **Mode:** self-hosted (open-source)
+- **Auto-recall:** enabled (injects relevant memories before every response)
+- **Auto-capture:** enabled (extracts facts automatically after every exchange)
+- **Embeddings:** Ollama `nomic-embed-text:latest` (local, 768 dims)
+- **LLM:** Kimi-K2.5 via Kimi native platform (fact extraction)
+- **Vector DB:** Redis Stack on port 6380 (same instance as MQ)
+- **CLI:** `openclaw mem0 search "<query>"`, `openclaw mem0 stats`
 
-Patches only exist in the pnpm-symlinked copy. **TODO:** Persist via `patch-package`.
-
-**Known issues:**
-- **Hyphenated scope names break RediSearch TAG queries** — use simple names (e.g. `splitfree` not `split-free`)
-- **Kimi-K2.5 is slow (~20-40s per add)** — reasoning model, but works correctly with mem0ai's 4096 max_tokens
-
-**Not yet wired:**
-- Agent SOUL.md files don't yet include Mem0 recall/memorize instructions
-- CEO doesn't yet store cross-cutting memories after subtask completion
-- No proactive context cutoff mechanism (architecture naturally bounds via task size)
-
-### Config
-
-```
-Skill dir:   ~/.openclaw/skills/mem0/
-Script:      ~/.openclaw/skills/mem0/scripts/mem0.js
-Package:     mem0ai@2.2.4 + ollama@0.6.3 + openai
-Embeddings:  Ollama nomic-embed-text:latest (local, 768 dims)
-LLM:         DeepInfra Kimi-K2.5 (OpenAI-compatible, cloud)
-Vector DB:   Redis Stack on port 6380 (same instance as MQ)
-```
+Configured in `openclaw.json` under `plugins.entries.openclaw-mem0`.

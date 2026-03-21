@@ -2,15 +2,15 @@
 
 ## Agents & Queues
 
-| Agent | OpenClaw ID | Queue | Responsibility |
-|---|---|---|---|
-| Secretary | main | `secretary` | Relay between user and CEO. Only user-facing agent. |
-| CEO | steve | `ceo` | The brain. Plans, dispatches, monitors, adapts, releases. |
-| Developer | ultron | `dev` | Writes code. Implements subtasks from CEO. |
-| QA | vision | `qa` | Code review. Reports findings to CEO. |
-| Designer | natasha | `designer` | UX design + review. Reports findings to CEO. |
+| Agent | OpenClaw ID | Queue | Telegram Bot | Responsibility |
+|---|---|---|---|---|
+| Secretary | main | `secretary` | default bot | Relay between user and CEO. Only user-facing agent. |
+| CEO | steve | `ceo` | steve bot | Plans, dispatches, monitors, adapts, releases. |
+| Developer | ultron | `dev` | ultron bot | Writes code. Implements subtasks. |
+| QA | vision | `qa` | vision bot | Code review. Routes passes/failures directly. |
+| Designer | natasha | `designer` | natasha bot | UX design + review. Routes passes/failures directly. |
 
-## Flow: CEO-driven parallel orchestration
+## Flow: Decentralized routing with CEO oversight
 
 ```
 User → Secretary → [ceo] CEO plans & breaks down
@@ -18,81 +18,36 @@ User → Secretary → [ceo] CEO plans & breaks down
                            ├─▶ [dev] subtask 1         ← dispatched now
                            ├─▶ [designer] subtask 2     ← dispatched now (parallel!)
                            │
-                           │   CEO monitors...
+                           │   Decentralized review loops:
+                           │   Dev → QA → (pass) → Designer → (pass) → CEO
+                           │   Dev → QA → (fail) → Dev → QA (up to 2 rounds)
+                           │   Dev → QA → Designer → (fail) → Dev → QA → Designer (up to 2 rounds)
                            │
-                           ├─▶ [qa] review subtask 1    ← when subtask 1 done
-                           ├─▶ [dev] subtask 3           ← when subtask 1+2 done
-                           │
-                           │   CEO handles feedback loops...
+                           │   Round 3+ escalates to CEO
                            │
                            └─▶ all done → [secretary] → User ✓
 ```
 
-**All results go back to CEO.** CEO decides all routing. No agent talks to another directly.
+**Routing rules:**
+- CEO dispatches initial subtasks to `dev` (with `returnTo: qa` for small/medium, `returnTo: ceo` for trivial)
+- QA routes passes to `designer` (UI) or `ceo` (non-UI)
+- QA routes bugs directly to `dev` (rounds 1-2), escalates to `ceo` (round 3+)
+- Designer routes passes to `ceo`, failures to `dev` (rounds 1-2), escalates (round 3+)
+- Dev always routes completed work to `returnTo` queue
 
-## CEO's 5 Phases
+## Dispatch Skill
 
-1. **Receive & Plan** — assess complexity, estimate effort, break into subtasks with dependency graph
-2. **Dispatch** — send subtasks to agents. Parallelize where no dependencies.
-3. **Monitor** — check progress, route QA/Designer results, handle feedback loops
-4. **Adapt** — when things fail: retry, break down further, try different approach, or ask user
-5. **Release** — ship it, ship with known issues, or escalate to user
-
-## Feedback Loops (CEO-controlled)
-
-```
-[qa] reports bugs → CEO routes to [dev] with bugs → CEO routes fix to [qa]
-[designer] reports UX issues → CEO routes to [dev] → CEO routes fix to [qa] → [designer]
-```
-
-**Loop limits:**
-- QA ↔ Dev: max 2 rounds per subtask, then CEO accepts or restructures
-- Designer ↔ Dev: max 2 rounds per subtask
-- Full task iterations: max 3, then CEO ships with known issues or escalates
-
-## Escalation Flow
-
-```
-Agent nack × 3 → auto-escalates to [secretary]
-Secretary → forwards to [ceo]
-CEO diagnoses → adjusts plan → re-dispatches or escalates to user
-```
+Agents use `~/.openclaw/skills/virtual-company/scripts/dispatch.js` for typed, validated commands instead of raw `mq.js`. See the `virtual-company` skill SKILL.md for all available commands.
 
 ## Key Fields
 
 - **`parentTaskId`** — links subtask to parent feature
 - **`subtaskId`** — unique subtask ID within a plan
-- **`returnTo`** — always `ceo`. All results go back to CEO.
-- **`type`** — `feature`, `dev-result`, `qa-review`, `design-spec`, `design-review`, `question`
-
-See `~/.openclaw/docs/virtual-company.md` for full JSON schemas and plan format.
-
-## Message Format (flat envelope)
-
-System fields use `_` prefix. Payload at top level:
-```
-_id, _ts, _from, _retries, _errors[], _progress, _processingStarted, _escalated
-task, project, projectPath, subtaskId, parentTaskId, returnTo, type, ...
-```
-
-## Checkpoint (Redis-based)
-
-```bash
-node mq.js checkpoint <queue> '{"step":"...","filesChanged":[...]}'
-```
-
-Stored in `_progress` field of the processing key. Preserved on `recover`, cleared on `nack`.
-
-## Error Context in nack
-
-Always include error context when nacking:
-```bash
-node mq.js nack <queue> '{"step":"...","error":"...","tried":"..."}'
-```
-
-`_errors[]` accumulates across retries. On retry, read `task._errors` and try a different approach.
+- **`returnTo`** — where Dev sends completed work (`qa` for normal tasks, `ceo` for trivial)
+- **`type`** — `feature`, `dev-result`, `qa-review`, `qa-escalation`, `design-spec`, `design-review`, `design-escalation`, `question`, `plan-approval`, `plan-response`
 
 ## Critical Ordering Rules
 
-1. **Publish first, ack second.** If you ack first and crash before publishing, the result is lost forever. If you publish first and crash before acking, the task stays recoverable (worst case: duplicate, which CEO can handle).
-2. **Single-slot processing.** Each queue has ONE processing key. Always: take → process → ack → take next. Never take twice without acking — the first task is silently overwritten.
+1. **Publish first, ack second.** Crash between = recoverable duplicate. Ack first + crash = lost forever.
+2. **Single-slot processing.** Always: take → process → ack → take next.
+3. **Wake after publish.** Call `sessions_send` with `sessionKey: "agent:<agentId>:main"` after every publish.

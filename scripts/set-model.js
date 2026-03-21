@@ -8,7 +8,7 @@
  *   list                  Show current model assignments
  *
  * Model aliases (case-insensitive):
- *   kimi   → deepinfra/moonshotai/Kimi-K2.5
+ *   kimi   → kimi/kimi-for-coding
  *   mimax  → deepinfra/MiniMaxAI/MiniMax-M2.5
  *
  * Examples:
@@ -24,7 +24,7 @@ import { resolve } from "node:path";
 const CONFIG_PATH = resolve(new URL("../openclaw.json", import.meta.url).pathname);
 
 const ALIASES = {
-  kimi:  "deepinfra/moonshotai/Kimi-K2.5",
+  kimi:  "kimi/kimi-for-coding",
   mimax: "deepinfra/MiniMaxAI/MiniMax-M2.5",
 };
 

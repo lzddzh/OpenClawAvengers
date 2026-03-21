@@ -156,14 +156,27 @@ async function main() {
       console.log(JSON.stringify({ ok: true, queue, id: envelope._id, length: len }));
 
     // ── take <queue> ───────────────────────────────────────────────────────────
+    // Atomic RPOP + SET via Lua script — single connection, no message loss.
     } else if (cmd === 'take') {
       const [queue] = args;
       if (!queue) { console.error('Usage: mq.js take <queue>'); process.exit(1); }
-      const val = await sendRedis(['RPOP', QUEUE_PREFIX + queue]);
-      if (!val) { console.log(JSON.stringify({ ok: true, task: null })); return; }
-      const task = JSON.parse(val);
-      task._processingStarted = new Date().toISOString();
-      await sendRedis(['SET', PROC_PREFIX + queue, JSON.stringify(task)]);
+      const luaScript = `
+        local val = redis.call('RPOP', KEYS[1])
+        if not val then return nil end
+        local task = cjson.decode(val)
+        task['_processingStarted'] = ARGV[1]
+        local encoded = cjson.encode(task)
+        redis.call('SET', KEYS[2], encoded)
+        return encoded
+      `;
+      const now = new Date().toISOString();
+      const result = await sendRedis([
+        'EVAL', luaScript, '2',
+        QUEUE_PREFIX + queue, PROC_PREFIX + queue,
+        now
+      ]);
+      if (!result) { console.log(JSON.stringify({ ok: true, task: null })); return; }
+      const task = JSON.parse(result);
       console.log(JSON.stringify({ ok: true, task }));
 
     // ── wait <queue> [timeoutSec] ──────────────────────────────────────────────
